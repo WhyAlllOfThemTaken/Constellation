@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NLGEP Network</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #fff; color: #000; font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 560px; margin: 0 auto; padding: 18vh 24px 24px; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  #msg { margin: 0 0 12px; }
+  #msg.err { color: #b00; }
+  progress { width: 100%; height: 10px; }
+  #btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  button { font: inherit; padding: 6px 14px; border: 1px solid #000; border-radius: 6px; background: #fff; cursor: pointer; }
+  .fine { margin-top: 28px; font-size: 13px; color: #555; }
+</style>
+</head>
+<body>
+<main>
+  <h1>NLGEP Network</h1>
+  <p id="msg" role="status" aria-live="polite">Starting…</p>
+  <progress id="bar" max="1" value="0" hidden></progress>
+  <div id="btns" hidden>
+    <button type="button" id="bRetry">Try again</button>
+    <button type="button" id="bPrev" hidden>Use the previous version</button>
+    <button type="button" id="bFresh">Download again</button>
+  </div>
+  <p class="fine">This small file is the NLGEP loader. The first time, it downloads NLGEP (about 5 MB) and saves it in
+    this browser; after that NLGEP starts straight away, works offline, and updates itself. Every download is checked
+    against NLGEP's signature before it runs.</p>
+</main>
+<script>
+/* NLGEP loader. Downloads the NLGEP build named in a signed manifest, checks the manifest's signature and the
+   build's SHA-256, keeps it (and the one before) in IndexedDB, and starts it by writing it into this page:
+   same page, so NLGEP keeps this file's storage (logins, tabs, apps). window.__nlLoader stays available to
+   NLGEP for updates. Sources, in order: Supabase Storage, GitHub, jsDelivr. */
+(function () {
+  'use strict';
+  var LOADER_VERSION = 1;
+  var KEY = { kty: 'EC', crv: 'P-256', x: '_UrQa7NsJyCC4SKQ-e_0H3trYSnR5YUsTvyNQ3ybXTc', y: 'euAT7gLBzt6mYlG5-Pg3HpYzSI3BabJvyT9TPkt_v40', ext: true };
+  var BASES = [
+    'https://ijplomreeoalelvqvrdr.supabase.co/storage/v1/object/public/apps/engine/',
+    'https://raw.githubusercontent.com/WhyAlllOfThemTaken/constellation/main/engine/',
+    'https://cdn.jsdelivr.net/gh/WhyAlllOfThemTaken/constellation@main/engine/'
+  ];
+  var FLAG = 'nlgep:loader:booting';
+  var $ = function (id) { return document.getElementById(id); };
+  function say(t, bad) { var m = $('msg'); if (m) { m.textContent = t; m.className = bad ? 'err' : ''; } }
+  function prog(f) { var b = $('bar'); if (!b) return; b.hidden = f == null; if (f != null) b.value = f; }
+
+  /* ── storage (IndexedDB) ── */
+  var dbp = null;
+  function db() {
+    return dbp || (dbp = new Promise(function (res, rej) {
+      var r = indexedDB.open('nlgep-loader', 1);
+      r.onupgradeneeded = function () { r.result.createObjectStore('kv'); };
+      r.onsuccess = function () { res(r.result); };
+      r.onerror = function () { dbp = null; rej(r.error || new Error('storage unavailable')); };
+    }));
+  }
+  function tx(mode, fn) {
+    return db().then(function (d) {
+      return new Promise(function (res, rej) {
+        var t = d.transaction('kv', mode), out, q = fn(t.objectStore('kv'));
+        if (q) q.onsuccess = function () { out = q.result; };
+        t.oncomplete = function () { res(out); };
+        t.onerror = t.onabort = function () { rej(t.error || new Error('storage error')); };
+      });
+    });
+  }
+  var get = function (k) { return tx('readonly', function (s) { return s.get(k); }); };
+  var put = function (k, v) { return tx('readwrite', function (s) { return s.put(v, k); }); };
+  var del = function (k) { return tx('readwrite', function (s) { return s.delete(k); }); };
+
+  /* ── checks ── */
+  var subtle = window.crypto && window.crypto.subtle;
+  var keyP = null;
+  function key() { return keyP || (keyP = subtle.importKey('jwk', KEY, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify'])); }
+  function unb64(s) { var b = atob(s), u = new Uint8Array(b.length); for (var i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
+  function hex(buf) { var u = new Uint8Array(buf), s = ''; for (var i = 0; i < u.length; i++) s += (u[i] < 16 ? '0' : '') + u[i].toString(16); return s; }
+  /* a manifest is {m: "<json>", s: "<base64 ECDSA P-256 signature of m>"} */
+  function verifyManifest(w) {
+    if (!w || typeof w.m !== 'string' || typeof w.s !== 'string') return Promise.reject(new Error('bad manifest'));
+    return key().then(function (k) {
+      return subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, k, unb64(w.s), new TextEncoder().encode(w.m));
+    }).then(function (ok) {
+      if (!ok) throw new Error('signature check failed');
+      var m = JSON.parse(w.m);
+      if (m.app !== 'nlgep' || !(m.n > 0) || !/^[0-9a-f]{64}$/.test(m.sha256) || !/^nlgep-\d+\.html$/.test(m.file)) throw new Error('bad manifest');
+      return m;
+    });
+  }
+  function sha(bytes) { return subtle.digest('SHA-256', bytes).then(hex); }
+
+  /* ── downloads ── */
+  function timeout(p, ms) { return Promise.race([p, new Promise(function (_, rej) { setTimeout(function () { rej(new Error('timed out')); }, ms); })]); }
+  /* the newest manifest that passes the signature check, from any source */
+  function latest() {
+    return Promise.all(BASES.map(function (b) {
+      return timeout(fetch(b + 'manifest.json?t=' + Date.now(), { cache: 'no-store', credentials: 'omit' }), 15000)
+        .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(function (w) { return verifyManifest(w).then(function (m) { return { m: m, w: w }; }); })
+        .catch(function () { return null; });
+    })).then(function (list) {
+      var best = null;
+      list.forEach(function (x) { if (x && (!best || x.m.n > best.m.n)) best = x; });
+      if (!best) throw new Error("Couldn't reach NLGEP's servers (Supabase, GitHub, jsDelivr)");
+      return best;
+    });
+  }
+  function readAll(r, onProg) {
+    var total = +r.headers.get('content-length') || 0;
+    if (!r.body || !r.body.getReader) return r.arrayBuffer();
+    var rd = r.body.getReader(), parts = [], got = 0;
+    function pump() {
+      return rd.read().then(function (x) {
+        if (x.done) { var out = new Uint8Array(got), o = 0; parts.forEach(function (p) { out.set(p, o); o += p.length; }); return out.buffer; }
+        parts.push(x.value); got += x.value.length; if (onProg && total) onProg(got / total);
+        return pump();
+      });
+    }
+    return pump();
+  }
+  /* the build a manifest names, from the first source that has it with the right SHA-256 */
+  function download(m, onProg) {
+    var i = 0;
+    function next() {
+      if (i >= BASES.length) return Promise.reject(new Error("Couldn't download NLGEP " + (m.label || m.n) + ' from any server'));
+      var u = BASES[i++] + m.file;
+      return timeout(fetch(u, { credentials: 'omit' }), 180000).then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return readAll(r, onProg);
+      }).then(function (buf) {
+        return sha(buf).then(function (h) {
+          if (h !== m.sha256) throw new Error('file check failed');
+          var html = new TextDecoder('utf-8').decode(buf);
+          /* hs: hash of the text as saved (decoding drops a byte-order mark, so it can differ from m.sha256) */
+          return sha(new TextEncoder().encode(html)).then(function (hs) { return { html: html, hs: hs }; });
+        });
+      }).catch(next);
+    }
+    return next();
+  }
+
+  /* ── starting NLGEP ── */
+  var cur = null, prev = null, checking = null;
+  var api = {
+    loaderVersion: LOADER_VERSION,
+    info: null,          /* the running build: {n, label, at, notes} */
+    pending: null,       /* a newer build that's downloaded and waiting for a restart */
+    started: function () { try { localStorage.removeItem(FLAG); } catch (e) {} },
+    check: function () {
+      if (checking || !cur) return checking || Promise.resolve(null);
+      return checking = latest().then(function (x) {
+        var top = api.pending ? api.pending.n : cur.m.n;
+        if (x.m.n <= top) return null;
+        return download(x.m).then(function (d) {
+          var rec = { m: x.m, w: x.w, html: d.html, hs: d.hs };
+          /* the saved copy (cur in memory no longer holds the page text) becomes "previous" */
+          return get('cur').then(function (old) { return old ? put('prev', old) : null; }).then(function () { return put('cur', rec); }).then(function () {
+            api.pending = { n: x.m.n, label: x.m.label, notes: x.m.notes };
+            try { window.dispatchEvent(new CustomEvent('nlgep-update-ready', { detail: api.pending })); } catch (e) {}
+            return api.pending;
+          });
+        });
+      }).catch(function (e) { try { console.warn('[NLGEP loader] update check:', e && e.message); } catch (_) {} return null; })
+        .then(function (r) { checking = null; return r; });
+    },
+    /* next start uses the version before this one */
+    rollback: function () {
+      return get('prev').then(function (p) { if (!p) throw new Error('No previous version saved'); return get('cur').then(function (c) { return put('cur', p).then(function () { return put('prev', c); }); }); });
+    },
+    repair: function () { return del('cur').then(function () { return del('prev'); }); }
+  };
+  function boot(rec) {
+    return sha(new TextEncoder().encode(rec.html)).then(function (h) {
+      if (h !== (rec.hs || rec.m.sha256)) throw new Error('the saved copy is damaged');
+      api.info = { n: rec.m.n, label: rec.m.label, at: rec.m.at, notes: rec.m.notes };
+      window.__nlLoader = api;
+      try { localStorage.setItem(FLAG, String(rec.m.n)); } catch (e) {}
+      var html = rec.html; rec.html = null;
+      document.open(); document.write(html); document.close();
+    });
+  }
+  function fresh() {
+    say('Downloading NLGEP (about 5 MB)…'); prog(0); $('btns').hidden = true;
+    return latest().then(function (x) {
+      say('Downloading NLGEP ' + (x.m.label || '') + '…');
+      return download(x.m, prog).then(function (d) {
+        prog(null); say('Saving…');
+        var rec = { m: x.m, w: x.w, html: d.html, hs: d.hs };
+        return put('cur', rec).then(function () { cur = { m: x.m, w: x.w }; return boot(rec); });
+      });
+    });
+  }
+  function trouble(text, err) {
+    prog(null);
+    say(text + (err && err.message ? ' (' + err.message + ')' : ''), true);
+    $('btns').hidden = false; $('bPrev').hidden = !prev;
+  }
+  function start(forceMenu) {
+    if (!subtle || !window.indexedDB || !window.TextEncoder) { trouble('This browser can\'t check or save NLGEP downloads. Use the full NLGEP file instead.'); return; }
+    Promise.all([get('cur'), get('prev')]).then(function (r) {
+      cur = r[0] || null; prev = r[1] || null;
+      var flag = null; try { flag = localStorage.getItem(FLAG); } catch (e) {}
+      if (forceMenu) { trouble('NLGEP repair'); return; }
+      if (cur && flag && +flag === cur.m.n) {
+        try { localStorage.removeItem(FLAG); } catch (e) {}
+        trouble('NLGEP didn\'t finish starting last time.');
+        return;
+      }
+      if (cur) return boot(cur).catch(function (e) { cur = null; return fresh(); });
+      return fresh();
+    }).catch(function (e) { trouble('NLGEP couldn\'t start.', e); });
+  }
+  $('bRetry').onclick = function () { $('btns').hidden = true; say('Starting…'); if (cur) boot(cur).catch(function (e) { trouble('NLGEP couldn\'t start.', e); }); else fresh().catch(function (e) { trouble('NLGEP couldn\'t download.', e); }); };
+  $('bPrev').onclick = function () { api.rollback().then(function () { return get('cur'); }).then(function (c) { cur = c; return boot(c); }).catch(function (e) { trouble('Couldn\'t switch versions.', e); }); };
+  $('bFresh').onclick = function () { api.repair().then(fresh).catch(function (e) { trouble('NLGEP couldn\'t download.', e); }); };
+  start(/(^|[#&])repair\b/.test(location.hash.slice(1)));
+})();
+</script>
+</body>
+</html>
